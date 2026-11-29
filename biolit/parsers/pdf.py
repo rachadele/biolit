@@ -32,19 +32,46 @@ _HEADING_LINE_RE = re.compile(
 )
 
 
+# A page with more characters than this is a figure drawn with font glyphs, not
+# text (a dense text page has under 10,000). R's pdf() device can draw every
+# point of a scatter plot as a ZapfDingbats "●"; one page of PMID 33910004's
+# preprint has 117,604, and pdfminer's line grouping did not finish on it.
+_MAX_PAGE_CHARS_FOR_LAYOUT = 30_000
+
+# The same symbol 20+ times in a row is plot glyphs, not prose.
+_GLYPH_RUN_RE = re.compile(r"([^\w\s])\1{19,}")
+
+
 def _extract_text(pdf_bytes: bytes) -> str:
     """Use pdfminer.six to extract raw text from PDF bytes."""
     try:
-        from pdfminer.high_level import extract_text_to_fp
-        from pdfminer.layout import LAParams
+        from pdfminer.converter import TextConverter
+        from pdfminer.layout import LAParams, LTChar
+        from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
+        from pdfminer.pdfpage import PDFPage
+
+        class _Converter(TextConverter):
+            def end_page(self, page):
+                laparams = self.laparams
+                n_chars = sum(isinstance(item, LTChar) for item in self.cur_item)
+                if n_chars > _MAX_PAGE_CHARS_FOR_LAYOUT:
+                    # Write this page's characters in content-stream order.
+                    self.laparams = None
+                try:
+                    super().end_page(page)
+                finally:
+                    self.laparams = laparams
 
         out = io.StringIO()
+        resources = PDFResourceManager()
         # boxes_flow=None skips pdfminer's hierarchical text-box grouping, a
         # heap loop that spun at 100% CPU (~1.7 GB) with no end on PMID 28485405.
-        extract_text_to_fp(
-            io.BytesIO(pdf_bytes), out, laparams=LAParams(boxes_flow=None)
-        )
-        return out.getvalue()
+        device = _Converter(resources, out, laparams=LAParams(boxes_flow=None))
+        interpreter = PDFPageInterpreter(resources, device)
+        for page in PDFPage.get_pages(io.BytesIO(pdf_bytes)):
+            interpreter.process_page(page)
+        device.close()
+        return _GLYPH_RUN_RE.sub(r"\1", out.getvalue())
     except ImportError:
         raise ImportError("Install pdfminer.six: pip install pdfminer.six")
     except Exception:
